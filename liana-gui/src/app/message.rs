@@ -14,11 +14,19 @@ use crate::{
     app::{
         cache::{DaemonCache, FiatPrice},
         error::Error,
+        state::{
+            map::{
+                external::ExternalWallet,
+                import::ImportFailure,
+                wallets::{ListedWallets, WalletKey},
+            },
+            MapWallet,
+        },
         view,
         wallet::Wallet,
     },
     daemon::{model::*, FeerateEstimate},
-    export::ImportExportMessage,
+    export::{self, ImportExportMessage},
     hw::HardwareWalletMessage,
     services::fiat::{
         api::{ListCurrenciesResult, PriceApiError},
@@ -69,6 +77,17 @@ pub enum Message {
     BroadcastModal(Result<HashSet<Txid>, Error>),
     RbfModal(Box<HistoryTransaction>, bool, Result<HashSet<Txid>, Error>),
     Export(ImportExportMessage),
+    MapLoaded(Result<Vec<MapWallet>, Error>),
+    MapLayoutSaved(Result<(), Error>),
+    MapWalletsListed(Result<ListedWallets, Error>),
+    /// Labels saved to a wallet added to the map.
+    MapWalletLabelsSaved(WalletKey, Result<HashMap<String, Option<String>>, Error>),
+    MapWalletImported(Result<ExternalWallet, ImportFailure>),
+    /// Id of the external wallet scanned again.
+    MapWalletRescanned(String, Result<ExternalWallet, ImportFailure>),
+    /// Id of the deleted external wallet.
+    MapExternalRemoved(String, Result<(), Error>),
+    MapTopologyExported(Result<(), export::Error>),
 }
 
 impl From<ImportExportMessage> for Message {
