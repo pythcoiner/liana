@@ -580,8 +580,10 @@ impl SelectKeySource {
             self.airgapped_signer = None;
             return self.on_next();
         }
-        self.form_alias.value = format!("{} {}", signer.vendor, signer.model);
-        self.form_alias.valid = true;
+        self.set_default_alias(
+            format!("{} {}", signer.vendor, signer.model),
+            signer.fingerprint,
+        );
         let account = self
             .form_account
             .unwrap_or(ChildNumber::from_hardened_idx(0).expect("hardcoded"));
@@ -636,8 +638,7 @@ impl SelectKeySource {
             return Task::none();
         }
 
-        self.form_alias.value = crate::t!("installer-hot-signer");
-        self.form_alias.valid = true;
+        self.set_default_alias(crate::t!("installer-hot-signer"), fingerprint);
 
         let derivation_path = derivation_path(self.network, account);
         let key_str = format!(
@@ -707,7 +708,7 @@ impl SelectKeySource {
                     *valid = warning.is_none();
                     if *valid {
                         self.selected_key = SelectedKey::New(Box::new(k.clone()));
-                        self.form_alias.value = k.name;
+                        self.set_default_alias(k.name, k.fingerprint);
                         let _ = self.on_next();
                     }
                 }
@@ -886,6 +887,12 @@ impl SelectKeySource {
                 None => SelectKeySourceMessage::None,
             })
         })
+    }
+    /// Fill the alias field with the default name of the key being added.
+    fn set_default_alias(&mut self, name: String, fingerprint: Fingerprint) {
+        self.form_alias.value = unique_alias(name, fingerprint, &self.keys);
+        self.form_alias.valid = true;
+        self.form_alias.warning = None;
     }
     fn on_update_alias(&mut self, alias: String) -> Task<Message> {
         // We do not allow editing of existing key
@@ -1688,6 +1695,27 @@ fn alias_already_exists(
     false
 }
 
+/// Append a counter to `name` if another key already uses it as its alias. The name is shortened
+/// when needed for the result to fit in `MAX_ALIAS_LEN`, the alias could not be edited otherwise.
+#[allow(clippy::type_complexity)]
+fn unique_alias(
+    name: String,
+    fingerprint: Fingerprint,
+    keys: &HashMap<Fingerprint, (Vec<(usize, usize)>, Key)>,
+) -> String {
+    if !alias_already_exists(&name, fingerprint, keys) {
+        return name;
+    }
+    (2..)
+        .map(|count| {
+            let suffix = format!(" {count}");
+            let base: String = name.chars().take(MAX_ALIAS_LEN - suffix.len()).collect();
+            format!("{}{suffix}", base.trim_end())
+        })
+        .find(|alias| !alias_already_exists(alias, fingerprint, keys))
+        .expect("there are more counters than keys")
+}
+
 /// LIANA_STANDARD_PATH: m/48'/0'/0'/2';
 /// LIANA_TESTNET_STANDARD_PATH: m/48'/1'/0'/2';
 pub async fn get_extended_pubkey(
@@ -1729,14 +1757,18 @@ mod tests {
 
     use crate::{
         airgap::device::Signer as AirgapSigner,
+        app::settings::{Provider, ProviderKey},
         device::Device,
         dir::LianaDirectory,
         installer::{
             descriptor::{Key, KeySource},
-            step::descriptor::editor::key::{Focus, PathData, SelectKeySource, SelectedKey, Step},
+            step::descriptor::editor::key::{
+                unique_alias, Focus, PathData, SelectKeySource, SelectedKey, Step, MAX_ALIAS_LEN,
+            },
         },
         signer::Signer,
     };
+    use liana_connect::keys::api::KeyKind;
 
     const ACCOUNT_KEYS: [&str; 3] = [
         "[9f141cf0/48'/1'/0'/2']tpubDFnReAwXvYd6RA46X55HuFpmvZsLanDrwHAUsdYEGEpNGTRnCdbDRXJGLTwDeqKURCPZUDgdkuuu9dYkuBNQHmSNBUu7V2CdLKwpJjx2JuC",
@@ -1799,6 +1831,91 @@ mod tests {
         assert_eq!(step.form_account, Some(ChildNumber::Hardened { index: 0 }));
         assert_eq!(selected(&step).key.to_string(), ACCOUNT_KEYS[0]);
         assert_eq!(selected(&step).name, "test vendor test signer");
+    }
+
+    /// Adds a key named `name` to the wallet, its fingerprint differs from the scanned signer's.
+    fn add_key_named(step: &mut SelectKeySource, name: &str) {
+        let fingerprint = Fingerprint::from([step.keys.len() as u8; 4]);
+        step.keys.insert(
+            fingerprint,
+            (
+                vec![(0, 0)],
+                Key {
+                    source: KeySource::Manual,
+                    name: name.to_owned(),
+                    fingerprint,
+                    key: DescriptorPublicKey::from_str(ACCOUNT_KEYS[0]).unwrap(),
+                    account: None,
+                },
+            ),
+        );
+    }
+
+    #[test]
+    fn a_scan_numbers_the_alias_already_used_by_another_key() {
+        for (used, expected) in [
+            (vec!["another key"], "test vendor test signer"),
+            (vec!["test vendor test signer"], "test vendor test signe 2"),
+            (
+                vec!["test vendor test signer", "test vendor test signe 2"],
+                "test vendor test signe 3",
+            ),
+        ] {
+            let mut step = select_key_source();
+            step.focus = Focus::ScanAirgapped;
+            for name in used {
+                add_key_named(&mut step, name);
+            }
+            let _ = step.on_airgapped_signer(scanned_signer());
+
+            assert_eq!(step.form_alias.value, expected);
+            assert!(step.form_alias.valid);
+            assert_eq!(selected(&step).name, expected);
+        }
+    }
+
+    #[test]
+    fn a_numbered_alias_fits_in_the_alias_field() {
+        let mut step = select_key_source();
+        let fingerprint = scanned_signer().fingerprint;
+        for (name, expected) in [
+            ("Krux", "Krux 2"),
+            ("Provider Name - Safety Net", "Provider Name - Safety 2"),
+        ] {
+            add_key_named(&mut step, name);
+            let alias = unique_alias(name.to_owned(), fingerprint, &step.keys);
+            assert_eq!(alias, expected);
+            assert!(alias.chars().count() <= MAX_ALIAS_LEN);
+        }
+    }
+
+    #[test]
+    fn a_provider_key_numbers_the_alias_already_used_by_another_key() {
+        let mut step = select_key_source();
+        step.focus = Focus::EnterCosignerToken;
+        step.actual_path.token_kind.push(KeyKind::Cosigner);
+        add_key_named(&mut step, "Provider - Cosigner");
+        let key = DescriptorPublicKey::from_str(ACCOUNT_KEYS[0]).unwrap();
+        let _ = step.on_provider_key(Ok(Key {
+            source: KeySource::Token(
+                KeyKind::Cosigner,
+                ProviderKey {
+                    uuid: "uuid".to_owned(),
+                    token: "token".to_owned(),
+                    provider: Provider {
+                        uuid: "uuid".to_owned(),
+                        name: "Provider".to_owned(),
+                    },
+                },
+            ),
+            fingerprint: key.master_fingerprint(),
+            name: "Provider - Cosigner".to_owned(),
+            key,
+            account: None,
+        }));
+
+        assert_eq!(step.step, Step::Details);
+        assert_eq!(step.form_alias.value, "Provider - Cosigner 2");
     }
 
     #[test]
